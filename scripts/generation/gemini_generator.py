@@ -1,8 +1,14 @@
 import os
+import math
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from google.genai.errors import ClientError
 
 
 load_dotenv()
@@ -12,6 +18,72 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # Chuỗi này là câu trả lời đặc biệt khi không có đủ căn cứ.
 ABSTAIN_MESSAGE = "INSUFFICIENT_EVIDENCE"
+
+_request_lock = Lock()
+_request_ready_at = 0.0
+_request_metrics = ContextVar("gemini_request_metrics", default=None)
+
+
+@contextmanager
+def track_gemini_requests():
+    """Đo số lần gọi client và thời gian nghỉ chủ động cho một lượt hỏi đáp."""
+    metrics = {"client_calls": 0, "quota_wait_seconds": 0.0}
+    token = _request_metrics.set(metrics)
+    try:
+        yield metrics
+    finally:
+        _request_metrics.reset(token)
+
+
+def _wait_for_quota(seconds):
+    started = time.perf_counter()
+    time.sleep(seconds)
+    metrics = _request_metrics.get()
+    if metrics is not None:
+        metrics["quota_wait_seconds"] += time.perf_counter() - started
+
+
+def is_daily_quota_error(error):
+    """Nhận biết quota theo ngày từ mã quota Google, để không retry theo phút."""
+    payload = getattr(error, "details", None)
+    if not isinstance(payload, dict):
+        return False
+    for detail in payload.get("error", {}).get("details", []):
+        for violation in detail.get("violations", []):
+            if "perday" in violation.get("quotaId", "").lower():
+                return True
+    return False
+
+
+def request_gemini(contents, config):
+    """Gọi Gemini với giới hạn nhịp dùng chung cho grader, rewrite và generator."""
+    global _request_ready_at
+
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise ValueError("Thiếu GEMINI_API_KEY trong .env")
+    interval = float(os.getenv("GEMINI_REQUEST_INTERVAL", "0"))
+    if not math.isfinite(interval) or interval < 0:
+        raise ValueError("GEMINI_REQUEST_INTERVAL phải là số hữu hạn không âm.")
+
+    for attempt in range(3):
+        with _request_lock:
+            delay = max(0.0, _request_ready_at - time.monotonic())
+            if delay > 0:
+                _wait_for_quota(delay)
+            _request_ready_at = time.monotonic() + interval
+        try:
+            metrics = _request_metrics.get()
+            if metrics is not None:
+                metrics["client_calls"] += 1
+            with genai.Client(api_key=api_key, http_options=types.HttpOptions(timeout=60000)) as client:
+                return client.models.generate_content(model=MODEL_NAME, contents=contents, config=config)
+        except ClientError as error:
+            if error.code != 429 or attempt == 2 or is_daily_quota_error(error):
+                raise
+            # Quota theo phút có thể được dùng chung với ứng dụng khác.
+            print("[Gemini] Chạm quota 429, chờ 60 giây rồi thử lại.", flush=True)
+            _wait_for_quota(60)
 
 # System instruction là vai trò và quy tắc chung Gemini phải tuân theo.
 # Nó tách biệt với câu hỏi và tài liệu cụ thể của từng lần gọi.
@@ -53,14 +125,6 @@ def generate_answer(question: str, contexts: list[dict]) -> str:
     if not contexts:
         return ABSTAIN_MESSAGE
 
-    # Lấy key từ .env; không ghi API key trực tiếp trong mã nguồn.
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise ValueError(
-            "Chưa tìm thấy GEMINI_API_KEY. "
-            "Hãy thêm key vào file .env ở thư mục gốc repo."
-        )
-
     # Phần nội dung thay đổi theo từng câu hỏi: câu hỏi + chunks đã truy xuất.
     user_content = f"""
 QUESTION:
@@ -70,11 +134,8 @@ EVIDENCE:
 {format_evidence(contexts)}
 """.strip()
 
-    client = genai.Client(api_key=api_key)
-
     # system_instruction đặt quy tắc chung, contents chứa dữ liệu của lượt này.
-    response = client.models.generate_content(
-        model=MODEL_NAME,
+    response = request_gemini(
         contents=user_content,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
