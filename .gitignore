@@ -222,3 +222,7 @@ __marimo__/
 # Data
 data/processed/
 /data/raw/
+
+# Keep generated experiment results local.
+/results/*
+!/results/.gitkeep

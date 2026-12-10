@@ -34,13 +34,17 @@ class AgenticRAGState(TypedDict, total=False):
     trace: list[dict]
 
 
-def build_graph(device="cuda", *, top_k=TOP_K, candidate_k=CANDIDATE_K):
+def build_graph(device="cuda", *, top_k=TOP_K, candidate_k=CANDIDATE_K, retrieval_resources=None):
     """Nạp tài nguyên một lần và tạo graph dùng lại được cho nhiều câu hỏi."""
     if top_k <= 0 or candidate_k < top_k:
         raise ValueError("Cần candidate_k >= top_k > 0.")
-    dense_model = SentenceTransformer(MODEL_NAME, device=device)
-    bm25_index = load_bm25()
-    reranker = CrossEncoder(RERANKER_MODEL, device=device)
+    if retrieval_resources is None:
+        retrieval_resources = (
+            SentenceTransformer(MODEL_NAME, device=device),
+            load_bm25(),
+            CrossEncoder(RERANKER_MODEL, device=device),
+        )
+    dense_model, bm25_index, reranker = retrieval_resources
 
     def initialize_node(state):
         # Mỗi lần invoke bắt đầu một câu hỏi độc lập, bộ đếm trở về 0.

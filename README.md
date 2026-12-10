@@ -84,7 +84,7 @@ Docker volume giữ lại dữ liệu PostgreSQL khi container dừng. Nếu đ�
 
 ## Chạy hỏi đáp
 
-Chọn một trong ba lệnh sau.
+Chọn một trong bốn lệnh sau.
 
 ```cmd
 :: Dense RAG
@@ -95,6 +95,9 @@ python -m scripts.retrieval.hybrid_rag_graph
 
 :: Hybrid RAG + Reranker
 python -m scripts.retrieval.hybrid_rag_graph --rerank
+
+:: Agentic RAG
+python -m scripts.retrieval.agentic_rag_graph
 ```
 
 Khi chương trình hiện `Nhập câu hỏi:`, thử câu sau.
@@ -103,3 +106,122 @@ Khi chương trình hiện `Nhập câu hỏi:`, thử câu sau.
 In Netcool/Impact IPL, what happens when Exit() is called inside a User Defined Function?
 ```
 
+## Agentic RAG bằng LangGraph
+
+Luồng Agentic dùng Hybrid + Reranker để chọn tối đa 5 đoạn bằng chứng. Gemini kiểm tra liệu các đoạn có đủ thông tin trả lời câu hỏi gốc hay chưa. Nếu thiếu, Gemini viết lại truy vấn và hệ thống tìm bổ sung tối đa một lần.
+
+```text
+START → initialize → retrieve → grade_evidence
+                                 ├─ đủ → generate → END
+                                 ├─ thiếu, chưa tìm bổ sung → rewrite_query → retrieve
+                                 └─ thiếu, đã tìm bổ sung → abstain → END
+```
+
+- Mỗi lượt tìm lấy tối đa 20 ứng viên sau RRF từ hai nhánh Dense và BM25.
+- Lượt bổ sung gộp ứng viên hai lượt theo `chunk_id`, tối đa 40 đoạn, rồi rerank theo câu hỏi gốc để chọn tối đa 5 đoạn.
+- Câu hỏi gốc luôn dùng để kiểm tra bằng chứng và sinh câu trả lời. Truy vấn viết lại phục vụ tìm kiếm.
+- Grader và query rewriter dùng `GEMINI_API_KEY` và `GEMINI_MODEL` trong `.env`. Phản hồi JSON được kiểm tra bằng Pydantic. Lỗi mạng, lỗi API hoặc JSON không hợp lệ được báo thành lỗi chạy.
+- Trạng thái cuối gồm `answered` hoặc `abstained`. Khi từ chối, `answer` là `INSUFFICIENT_EVIDENCE`. Generator vẫn có thể từ chối sau khi grader đánh dấu đủ bằng chứng.
+- `trace` trong state ghi truy vấn, các mã đoạn, kết quả grader và đường đi của graph để phục vụ đánh giá.
+
+Cài các thư viện và chạy từ thư mục gốc repo sau khi PostgreSQL và BM25 index đã sẵn sàng.
+
+```cmd
+python -m pip install -r requirements.txt
+python -m scripts.retrieval.agentic_rag_graph
+```
+
+Mặc định embedding và reranker chạy CUDA. Có thể chỉ định câu hỏi bằng tham số và chọn CPU khi cần.
+
+```cmd
+python -m scripts.retrieval.agentic_rag_graph --question "In Netcool/Impact IPL, what happens when Exit() is called inside a User Defined Function?"
+python -m scripts.retrieval.agentic_rag_graph --device cpu
+```
+
+Khi đánh giá nhiều câu hỏi, tạo graph một lần và gọi `graph.invoke({"question": question})` cho từng câu. Mỗi lần gọi khởi tạo lại bộ đếm và trace.
+
+Kiểm tra các nhánh graph bằng dữ liệu giả lập, gồm giới hạn tìm bổ sung, gộp ứng viên và xử lý lỗi API.
+
+```cmd
+python -m unittest discover -s tests -p test_agentic_rag.py -v
+```
+
+## Evaluation
+
+Bộ đánh giá chạy cùng một mẫu câu hỏi qua bốn cấu hình, rồi tổng hợp chỉ số truy xuất và điểm chất lượng câu trả lời.
+
+### 1. Chọn tập câu hỏi
+
+Mẫu mặc định `evaluation/sample.jsonl` đã có sẵn. Chạy lệnh bên dưới để tạo mẫu khi file chưa tồn tại.
+
+```cmd
+python -m scripts.evaluation.prepare_sample --size 30 --seed 42
+```
+
+Tạo `evaluation/sample.jsonl` và `evaluation/sample.manifest.json`, gồm 15 câu original-positive và 15 câu original-impossible từ DEV. Câu hỏi, đáp án và nhãn gốc giữ nguyên; chọn ngẫu nhiên theo seed, không lọc theo kết quả mô hình. Mẫu đã tạo không bị ghi đè. Có thể chọn 50 câu bằng `--size 50 --output evaluation/sample50.jsonl`.
+
+Đây là đánh giá phát triển trên DEV đã được khảo sát trước đây, không phải test ngoài hoàn toàn chưa thấy. Với 30 câu, các metric retrieval/accuracy theo nhãn positive chỉ có mẫu số 15.
+
+### 2. Chạy bốn cấu hình
+
+Kiểm tra kế hoạch trước, không nạp model hoặc gọi Gemini:
+
+```cmd
+python -m scripts.evaluation.run --dry-run
+```
+
+Khi đã sẵn sàng quota, PostgreSQL và BM25 index, chạy thật:
+
+```cmd
+python -m scripts.evaluation.run
+```
+
+Mặc định CUDA, Top 5, 20 ứng viên mỗi nhánh và khoảng cách gọi Gemini tối thiểu 5 giây. Chạy 30 câu × 4 cấu hình tạo 120 lượt hỏi đáp; số request API có thể lớn hơn vì Agentic có grader, rewrite và generator. Chỉ câu hỏi được truyền vào RAG; reference và gold_filename chỉ dùng để chấm.
+
+Mỗi đợt chỉ có một thư mục `results/evaluation/<timestamp>/`:
+
+- `run.json`: cấu hình, hash code/tập câu hỏi, fingerprint pgvector và BM25, cùng tiến độ.
+- `responses.jsonl`: câu trả lời, context thực sự được cấp, trace và thời gian từng lượt.
+- `manual_review.csv`: bảng chấm tạo sau khi chạy đủ.
+- `summary.csv`: bảng so sánh bốn cấu hình.
+- `errors.jsonl`: chỉ xuất hiện nếu có lượt lỗi.
+
+Nếu lỗi mạng/API hoặc hết quota, các lượt thành công vẫn được giữ. Tiếp tục tại chính thư mục đó, chỉ chạy những cặp ID/cấu hình còn thiếu:
+
+```cmd
+python -m scripts.evaluation.run --resume results/evaluation/THU_MUC_BI_LOI
+```
+
+Chạy một tiến trình cho mỗi thư mục kết quả và giữ nguyên các index trong suốt đợt. Runner ghi checkpoint và bảng chấm vào file tạm rồi thay file đích. Khi resume, code, model, cấu hình, tập câu hỏi và fingerprint của hai index phải khớp đợt gốc. Đợt đã hoàn thành không được ghi đè. Lỗi dịch vụ không được tính thành đáp án sai hoặc abstention.
+
+### 3. Chấm nội dung rồi tổng hợp
+
+Trong `manual_review.csv`, đọc câu hỏi/reference/câu trả lời và đối chiếu các context tương ứng trong `responses.jsonl`:
+
+- `answer_correct`: 0/1 trên câu original-positive. Từ chối câu positive tự nhận 0.
+- `total_claims`: số phát biểu thực tế; không đếm lời dẫn và nhãn nguồn.
+- `grounded_claims`: phát biểu có ít nhất một context đã cấp hỗ trợ.
+- `correctly_cited_claims`: phát biểu trích ít nhất một nguồn thực sự hỗ trợ.
+- `reviewer`, `notes`: ghi người chấm và lý do. Nếu do trợ lý chấm, ghi rõ assistant_review và xem là sơ bộ, không phải thẩm định người chấm độc lập.
+
+Giữ nguyên các cột câu hỏi/câu trả lời/nhãn; chỉ nhập điểm và nhận xét. Cần 0 <= cited <= grounded <= total. Câu impossible vẫn chấm grounding/citation nếu hệ thống trả lời, nhưng không điền answer_correct. Đánh dấu trường hợp nhãn/reference có vấn đề trong notes, không tự relabel.
+
+```cmd
+python -m scripts.evaluation.summarize results/evaluation/THU_MUC_DA_XONG
+```
+
+Hit@5 và MRR@5 được tính tự động từ tên tài liệu chuẩn trong các context đã lưu, không truy xuất lại. Thứ hạng tính theo chunk. Với một gold_filename, Recall@5 theo nhãn đó trùng Hit@5. Một tài liệu chuẩn không bao phủ mọi tài liệu liên quan khác hoặc chứng minh đoạn đã chứa đáp án.
+
+Accuracy có mẫu số là số câu positive; từ chối nhận 0. Grounding/citation cộng số phát biểu trên các đầu ra có trả lời. Khi chưa chấm đủ, các điểm nội dung để trống và ghi số pending, không coi là 0. Các tỷ lệ abstention chỉ so với nhãn gốc; impossible không tự chứng minh không có đáp án trong corpus đầy đủ.
+
+Độ trễ ghi cả thời gian thực và thời gian đã trừ nghỉ chủ động do quota. Cả hai gồm mạng, inference và retry dịch vụ. Bốn luồng dùng chung tài nguyên truy xuất và model được warm-up trước khi bắt đầu đo. Số `client_calls` trong summary chỉ thuộc các lượt hoàn thành. Lượt lỗi được ghi riêng trong `errors.jsonl`. SDK có thể tự retry thêm bên trong.
+
+Code hiện có ba phần nhỏ trong `evaluation/`: `files.py` (dữ liệu và I/O), `runner.py` (chạy bốn cấu hình), `metrics.py` (chấm từ file). Các lệnh ở `scripts/evaluation/` chỉ đọc tham số rồi gọi các phần này.
+
+## Kiểm thử offline
+
+```cmd
+python -m unittest discover -s tests -v
+```
+
+Các kiểm thử dùng dữ liệu giả lập, không gọi API, không cần GPU hoặc PostgreSQL. Chúng kiểm tra lấy mẫu, metric, lưu tiến độ/resume và ngân sách; không chứng minh LLM grader đánh giá đúng trên dữ liệu thật.
