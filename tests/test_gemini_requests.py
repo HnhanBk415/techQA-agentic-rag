@@ -3,6 +3,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+import httpx
 from google.genai.errors import ClientError
 
 from scripts.generation import gemini_generator as gemini
@@ -67,6 +68,25 @@ class GeminiRequestTests(unittest.TestCase):
             self.assertEqual(gemini.request_gemini("question", None), "ok")
             self.assertEqual(request.call_count, 2)
             sleep.assert_called_once_with(60)
+
+    def test_transient_protocol_error_retries_with_backoff_and_raises_after_three(self):
+        err = httpx.RemoteProtocolError("Server disconnected")
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "test", "GEMINI_REQUEST_INTERVAL": "0"}),
+            patch.object(gemini, "_request_ready_at", 0.0),
+            patch.object(gemini.time, "sleep") as sleep,
+            patch.object(gemini.genai, "Client") as factory,
+        ):
+            request = factory.return_value.__enter__.return_value.models.generate_content
+            request.side_effect = [err, err, "ok"]
+            self.assertEqual(gemini.request_gemini("question", None), "ok")
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
+
+            sleep.reset_mock()
+            request.side_effect = [err, err, err]
+            with self.assertRaises(httpx.RemoteProtocolError):
+                gemini.request_gemini("question", None)
+            self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2])
 
 
 if __name__ == "__main__":

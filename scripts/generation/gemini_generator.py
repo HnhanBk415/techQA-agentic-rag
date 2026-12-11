@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
 
+import httpx
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
@@ -84,9 +85,26 @@ def request_gemini(contents, config):
             # Quota theo phút có thể được dùng chung với ứng dụng khác.
             print("[Gemini] Chạm quota 429, chờ 60 giây rồi thử lại.", flush=True)
             _wait_for_quota(60)
+        except (httpx.HTTPError, ConnectionError, TimeoutError) as error:
+            if attempt == 2:
+                raise
+            print(f"[Gemini] Lỗi kết nối ({type(error).__name__}), chờ {2 ** attempt} giây rồi thử lại.", flush=True)
+            time.sleep(2 ** attempt)
 
-# System instruction là vai trò và quy tắc chung Gemini phải tuân theo.
-# Nó tách biệt với câu hỏi và tài liệu cụ thể của từng lần gọi.
+EVIDENCE_POLICY = """
+Dùng các đoạn nguồn phối hợp với nhau để trả lời đúng yêu cầu chính.
+- Nguyên nhân: giải thích nguyên nhân dựa trên nguồn.
+- Cách làm hoặc khắc phục: đưa ra hành động cốt lõi và các điều kiện cần để thực hiện.
+- Nơi tìm thông tin: nêu tên, mã định danh hoặc đường dẫn tài liệu, đồng thời tóm tắt các chi tiết trọng tâm có sẵn trong nguồn (như mô tả lỗi, lỗ hổng hoặc điểm CVSS nếu nguồn có).
+- Khả năng hỗ trợ: xác nhận hoặc phủ định theo đúng sản phẩm, phiên bản và điều kiện.
+Giữ đúng sản phẩm, phiên bản, nền tảng và mã lỗi đã nêu. Nếu câu hỏi không nêu
+phiên bản, có thể trả lời có điều kiện theo phiên bản được nguồn hỗ trợ. Đoạn mô
+tả triệu chứng hoặc cùng chủ đề không đủ để suy ra cách làm. Không đòi toàn bộ tài
+liệu khi nguồn đã hỗ trợ hành động chính. Nếu nguồn nêu rõ cú pháp, giá trị hợp lệ hoặc giới hạn cấu hình giúp giải thích trực tiếp nguyên nhân hay cách xử lý câu hỏi thì xem là đủ bằng chứng, không từ chối chỉ vì nguồn không lặp lại nguyên văn câu hỏi. Nếu thiếu thông tin thiết yếu hoặc có
+mâu thuẫn không thể giải quyết từ nguồn, xem bằng chứng là không đủ.
+""".strip()
+
+
 SYSTEM_INSTRUCTION = f"""
 Bạn là trợ lý trả lời câu hỏi kỹ thuật.
 
@@ -96,6 +114,9 @@ Hãy tuân thủ các quy tắc sau:
 3. Nếu evidence không đủ để trả lời, chỉ trả về đúng: {ABSTAIN_MESSAGE}
 4. Trả lời ngắn gọn bằng cùng ngôn ngữ với câu hỏi.
 5. Trích dẫn bằng nhãn nguồn đã cho, ví dụ [S1]. Không tự tạo nhãn nguồn.
+6. Với câu hỏi cần nhiều bước, nêu đủ các bước và điều kiện thiết yếu trong nguồn.
+
+{EVIDENCE_POLICY}
 """.strip()
 
 
@@ -106,12 +127,12 @@ def format_evidence(contexts: list[dict]) -> str:
     for index, chunk in enumerate(contexts, start=1):
         source_label = f"S{index}"
         document_id = chunk.get("doc_id", "unknown_document")
-        chunk_id = chunk.get("chunk_id", "unknown_chunk")
+        chunk_ids = chunk.get("chunk_ids") or [chunk.get("chunk_id", "unknown_chunk")]
         chunk_text = chunk.get("text", "")
 
         # Ví dụ nhãn: [S1] - doc_id=swg21675316.txt - chunk_id=...
         evidence_blocks.append(
-            f"[{source_label}] doc_id={document_id}; chunk_id={chunk_id}\n"
+            f"[{source_label}] doc_id={document_id}; chunks={', '.join(chunk_ids)}\n"
             f"{chunk_text}"
         )
 
@@ -119,7 +140,7 @@ def format_evidence(contexts: list[dict]) -> str:
 
 
 # Gửi câu hỏi và chunks truy xuất được lên Gemini để sinh câu trả lời.
-def generate_answer(question: str, contexts: list[dict]) -> str:
+def generate_answer(question: str, contexts: list[dict], *, supporting_sources=()) -> str:
 
     # Không gọi API nếu không có tài liệu nào để làm căn cứ.
     if not contexts:
@@ -133,12 +154,16 @@ QUESTION:
 EVIDENCE:
 {format_evidence(contexts)}
 """.strip()
+    if supporting_sources:
+        labels = ", ".join(f"[S{index}]" for index in supporting_sources)
+        user_content += f"\n\nĐoạn nguồn được đề xuất để kiểm tra trước: {labels}"
 
     # system_instruction đặt quy tắc chung, contents chứa dữ liệu của lượt này.
     response = request_gemini(
         contents=user_content,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_INSTRUCTION,
+            temperature=0,
         ),
     )
 
