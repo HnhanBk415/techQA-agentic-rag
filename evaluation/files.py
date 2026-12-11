@@ -8,7 +8,7 @@ from pathlib import Path
 
 CONFIGURATIONS = ("dense", "hybrid", "hybrid_rerank", "agentic")
 REVIEW_FIELDS = ("id", "configuration", "is_impossible", "question", "reference_answer",
-                 "answer", "status", "answer_correct", "total_claims", "grounded_claims",
+                 "answer", "status", "answer_correct", "answer_evidence_present", "total_claims", "grounded_claims",
                  "correctly_cited_claims", "reviewer", "notes")
 
 

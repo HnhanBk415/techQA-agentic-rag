@@ -25,21 +25,23 @@ def read_reviews(path, records):
             if key not in expected or key in result:
                 raise ValueError("Bảng chấm có lượt trùng hoặc ngoài kết quả.")
             score = {}
-            for field in ("answer_correct", "total_claims", "grounded_claims", "correctly_cited_claims"):
+            for field in ("answer_correct", "answer_evidence_present", "total_claims", "grounded_claims", "correctly_cited_claims"):
                 value = row.get(field, "").strip()
                 score[field] = int(value) if value else None
                 if score[field] is not None and score[field] < 0:
                     raise ValueError("Điểm không được âm.")
             if score["answer_correct"] not in (None, 0, 1):
                 raise ValueError("answer_correct chỉ nhận 0/1 hoặc để trống.")
+            if score["answer_evidence_present"] not in (None, 0, 1):
+                raise ValueError("answer_evidence_present chỉ nhận 0/1 hoặc để trống.")
             record = expected[key]
             for field in ("question", "reference_answer", "answer", "status"):
                 if row.get(field) != record.get(field):
                     raise ValueError("Nội dung bảng chấm không khớp kết quả gốc.")
             if row.get("is_impossible") != str(record["is_impossible"]):
                 raise ValueError("Nhãn trong bảng chấm đã bị đổi.")
-            if record["is_impossible"] and score["answer_correct"] is not None:
-                raise ValueError("Không chấm accuracy trên nhãn impossible.")
+            if record["is_impossible"] and any(score[f] is not None for f in ("answer_correct", "answer_evidence_present")):
+                raise ValueError("Nhãn impossible để trống accuracy và answer_evidence_present.")
             counts = [score[f] for f in ("total_claims", "grounded_claims", "correctly_cited_claims")]
             if any(v is not None for v in counts) and not all(v is not None for v in counts):
                 raise ValueError("Điền đủ ba số đếm phát biểu hoặc để trống cả ba.")
@@ -48,7 +50,9 @@ def read_reviews(path, records):
             if record["status"] == "abstained":
                 if any(v not in (None, 0) for v in counts) or score["answer_correct"] not in (None, 0):
                     raise ValueError("Câu từ chối không có phát biểu và không đúng trên nhãn positive.")
-            elif any(v is not None for v in score.values()):
+            if score["answer_evidence_present"] is not None or (
+                record["status"] == "answered" and any(v is not None for v in score.values())
+            ):
                 if not row.get("reviewer", "").strip() or not row.get("notes", "").strip():
                     raise ValueError("Điểm nội dung cần người chấm và nhận xét.")
             result[key] = score
@@ -68,6 +72,8 @@ def summarize(records, reviews=None):
         negative = [r for r in rows if r["is_impossible"]]
         answered = [r for r in rows if r["status"] == "answered"]
         retrieval = [retrieval_score(r["contexts"], r["gold_filename"]) for r in positive]
+        evidence_reviews = [reviews.get((r["id"], configuration), {}).get("answer_evidence_present") for r in positive]
+        pending_evidence = evidence_reviews.count(None)
         correct = []
         for row in positive:
             value = 0 if row["status"] == "abstained" else reviews.get((row["id"], configuration), {}).get("answer_correct")
@@ -83,6 +89,8 @@ def summarize(records, reviews=None):
             "positive_questions": len(positive), "impossible_questions": len(negative),
             "hit_at_5": sum(v[0] for v in retrieval) / len(positive) if positive else None,
             "mrr_at_5": sum(v[1] for v in retrieval) / len(positive) if positive else None,
+            "answer_evidence_rate": sum(evidence_reviews) / len(positive) if positive and pending_evidence == 0 else None,
+            "pending_evidence_reviews": pending_evidence,
             "answered": len(answered), "abstained": len(rows) - len(answered),
             "label_based_correct_abstention_rate": sum(r["status"] == "abstained" for r in negative) / len(negative) if negative else None,
             "label_based_false_abstention_rate": sum(r["status"] == "abstained" for r in positive) / len(positive) if positive else None,

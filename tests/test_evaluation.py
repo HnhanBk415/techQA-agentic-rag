@@ -187,6 +187,26 @@ class EvaluationTests(unittest.TestCase):
             run_batch(self.sample, target, interval=0, runner_factory=lambda device: lambda configuration, question: bad)
         self.assertEqual((target / "responses.jsonl").read_text(encoding="utf-8"), "")
 
+    def test_answer_evidence_is_reviewed_even_after_abstention(self):
+        target = self.folder / "evidence_reviews"
+        self.run_fake(target)
+        records = [json.loads(line) for line in (target / "responses.jsonl").read_text(encoding="utf-8").splitlines()]
+        for row in records:
+            row.update(answer="INSUFFICIENT_EVIDENCE", status="abstained")
+        review_file = self.folder / "evidence_review.csv"
+        make_review_file(records, review_file)
+        with review_file.open(encoding="utf-8-sig", newline="") as file:
+            reviews = list(csv.DictReader(file))
+        self.assertIsNone(summarize(records, read_reviews(review_file, records))[0]["answer_evidence_rate"])
+        for row in reviews:
+            if row["is_impossible"] == "False":
+                row.update(answer_evidence_present=1, reviewer="test_reviewer", notes="Context contains the solution.")
+        write_csv(review_file, reviews)
+        for summary in summarize(records, read_reviews(review_file, records)):
+            self.assertEqual(summary["answer_evidence_rate"], 1)
+            self.assertEqual(summary["answer_accuracy"], 0)
+            self.assertEqual(summary["pending_evidence_reviews"], 0)
+
     def test_summary_command_uses_saved_contexts_and_rejects_modified_raw_file(self):
         target = self.folder / "summary_command"
         self.run_fake(target)

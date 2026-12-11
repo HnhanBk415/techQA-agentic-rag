@@ -25,7 +25,10 @@ def main():
         accuracy = "chưa chấm đủ" if row["answer_accuracy"] is None else f"{row['answer_accuracy']:.3f}"
         hit = "không có câu positive" if row["hit_at_5"] is None else f"{row['hit_at_5']:.3f}"
         mrr = "không có câu positive" if row["mrr_at_5"] is None else f"{row['mrr_at_5']:.3f}"
-        print(f"{row['configuration']}: Hit@5={hit} | MRR@5={mrr} | accuracy={accuracy} | còn {row['pending_claim_reviews']} đầu ra chờ chấm phát biểu")
+        evidence = row["answer_evidence_rate"]
+        coverage = f"{evidence:.3f}" if evidence is not None else f"chờ chấm {row['pending_evidence_reviews']} câu"
+        print(f"{row['configuration']}: Hit@5={hit} | MRR@5={mrr} | accuracy={accuracy} | "
+              f"có lời giải trong context={coverage} | còn {row['pending_claim_reviews']} đầu ra chờ chấm phát biểu")
     print("Đã lưu đầy đủ chỉ số tại:", args.run_dir / "summary.csv")
 
 
