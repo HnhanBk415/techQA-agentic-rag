@@ -5,6 +5,7 @@ from sentence_transformers import SentenceTransformer
 
 from scripts.generation.gemini_generator import generate_answer
 from scripts.retrieval.dense_search_pgvector import MODEL_NAME, retrieve_pgvector
+from scripts.retrieval.evidence_context import expand_contexts
 
 
 class DenseRAGState(TypedDict):
@@ -29,7 +30,7 @@ def build_graph():
             model=model,
             top_k=5,
         )
-        return {"contexts": retrieved_chunks}
+        return {"contexts": expand_contexts(retrieved_chunks, model.tokenizer)}
 
     # Đưa câu hỏi và chunks trong state cho Gemini trả lời
     def generate_node(state: DenseRAGState) -> dict:

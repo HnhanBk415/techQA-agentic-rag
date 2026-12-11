@@ -1,3 +1,4 @@
+import argparse
 from sentence_transformers import CrossEncoder, SentenceTransformer
 
 from scripts.retrieval.bm25_search import load_bm25
@@ -43,13 +44,17 @@ def rerank_chunks(question, candidates, reranker, top_k=5):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
+    args = parser.parse_args()
+
     question = input("Nhập câu hỏi: ").strip()
     if not question:
         return
 
-    dense_model = SentenceTransformer(MODEL_NAME)
+    dense_model = SentenceTransformer(MODEL_NAME, device=args.device)
     bm25_index = load_bm25()
-    reranker = CrossEncoder(RERANKER_MODEL, device="cuda")
+    reranker = CrossEncoder(RERANKER_MODEL, device=args.device)
     print("Thiết bị reranker:", reranker.device)
 
     # Lấy tối đa 20 kết quả mỗi nhánh. Giữ 20 chunk tốt nhất sau RRF.

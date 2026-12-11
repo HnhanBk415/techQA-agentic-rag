@@ -38,24 +38,28 @@ class AgenticGraphTests(unittest.TestCase):
         self.mocks = {}
         for name in (
             "SentenceTransformer", "CrossEncoder", "load_bm25", "retrieve_hybrid",
-            "rerank_chunks", "grade_evidence", "rewrite_query", "generate_answer",
+            "rerank_chunks", "expand_contexts", "grade_evidence", "rewrite_query", "generate_answer",
         ):
             self.mocks[name] = stack.enter_context(patch.object(agentic, name))
         self.mocks["retrieve_hybrid"].return_value = make_chunks("first")
         self.mocks["rerank_chunks"].side_effect = fake_rerank
+        self.mocks["expand_contexts"].side_effect = lambda chunks, tokenizer: [
+            {**chunk, "chunk_ids": [chunk["chunk_id"]]} for chunk in chunks
+        ]
         self.mocks["generate_answer"].return_value = "Supported answer [S1]"
         self.mocks["rewrite_query"].return_value = "Rewritten technical query"
         self.graph = agentic.build_graph()
 
     def test_answer_without_retry(self):
         self.mocks["grade_evidence"].return_value = controller.EvidenceAssessment(
-            sufficient=True, reason="Đủ bằng chứng."
+            sufficient=True, reason="Đủ bằng chứng.", supporting_sources=[1]
         )
         result = self.graph.invoke({"question": "Original question"})
         self.assertEqual(result["status"], "answered")
         self.assertEqual(result["retry_count"], 0)
         self.assertEqual(len(result["contexts"]), 5)
         self.mocks["rewrite_query"].assert_not_called()
+        self.assertNotIn("supporting_sources", self.mocks["generate_answer"].call_args.kwargs)
         self.assertEqual(self.mocks["retrieve_hybrid"].call_count, 1)
         self.assertEqual(
             [event["node"] for event in result["trace"]],
@@ -67,8 +71,8 @@ class AgenticGraphTests(unittest.TestCase):
         second = [first[0], *make_chunks("second", 19)]
         self.mocks["retrieve_hybrid"].side_effect = [first, second]
         self.mocks["grade_evidence"].side_effect = [
-            controller.EvidenceAssessment(sufficient=False, reason="Thiếu phiên bản."),
-            controller.EvidenceAssessment(sufficient=True, reason="Đủ bằng chứng."),
+            controller.EvidenceAssessment(sufficient=False, reason="Thiếu phiên bản.", supporting_sources=[]),
+            controller.EvidenceAssessment(sufficient=True, reason="Đủ bằng chứng.", supporting_sources=[1]),
         ]
         result = self.graph.invoke({"question": "Original question"})
         self.assertEqual(result["retry_count"], 1)
@@ -81,7 +85,11 @@ class AgenticGraphTests(unittest.TestCase):
             [c.args[0] for c in self.mocks["retrieve_hybrid"].call_args_list],
             ["Original question", "Rewritten technical query"],
         )
-        for name in ("grade_evidence", "rerank_chunks", "generate_answer"):
+        self.assertEqual(
+            [c.args[0] for c in self.mocks["rerank_chunks"].call_args_list],
+            ["Original question", "Original question", "Rewritten technical query"],
+        )
+        for name in ("grade_evidence", "generate_answer"):
             self.assertTrue(all(
                 c.args[0] == "Original question"
                 for c in self.mocks[name].call_args_list
@@ -90,9 +98,31 @@ class AgenticGraphTests(unittest.TestCase):
         self.assertNotIn("rrf_rank", result["contexts"][0])
         self.assertEqual(result["contexts"][0]["retrieval_rank"], 1)
 
+    def test_retry_promotes_chunk_with_higher_rewrite_rerank_score(self):
+        first = make_chunks("first")
+        second = make_chunks("second")
+        self.mocks["retrieve_hybrid"].side_effect = [first, second]
+        self.mocks["grade_evidence"].side_effect = [
+            controller.EvidenceAssessment(sufficient=False, reason="Thiếu hướng dẫn.", supporting_sources=[]),
+            controller.EvidenceAssessment(sufficient=True, reason="Đủ bằng chứng.", supporting_sources=[1]),
+        ]
+
+        def score_by_query(question, candidates, reranker, top_k):
+            ranked = []
+            for index, chunk in enumerate(candidates):
+                score = 5.0 if (question == "Rewritten technical query" and chunk["chunk_id"] == "second_19") else 1.0 - index * 0.01
+                ranked.append({**chunk, "rrf_rank": index + 1, "rrf_score": chunk["score"], "score": score})
+            ranked.sort(key=lambda item: -item["score"])
+            return ranked[:top_k]
+
+        self.mocks["rerank_chunks"].side_effect = score_by_query
+        result = self.graph.invoke({"question": "Original question"})
+        self.assertEqual(result["contexts"][0]["chunk_id"], "second_19")
+        self.assertEqual(result["contexts"][0]["score"], 5.0)
+
     def test_insufficient_evidence_stops_after_one_retry(self):
         self.mocks["grade_evidence"].return_value = controller.EvidenceAssessment(
-            sufficient=False, reason="Vẫn thiếu bằng chứng."
+            sufficient=False, reason="Vẫn thiếu bằng chứng.", supporting_sources=[]
         )
         result = self.graph.invoke({"question": "Unknown question"})
         self.assertEqual(result["answer"], agentic.ABSTAIN_MESSAGE)
@@ -105,19 +135,32 @@ class AgenticGraphTests(unittest.TestCase):
 
     def test_generator_abstention_is_reported(self):
         self.mocks["grade_evidence"].return_value = controller.EvidenceAssessment(
-            sufficient=True, reason="Đủ bằng chứng."
+            sufficient=True, reason="Đủ bằng chứng.", supporting_sources=[1]
         )
         self.mocks["generate_answer"].return_value = agentic.ABSTAIN_MESSAGE
         result = self.graph.invoke({"question": "Question"})
         self.assertEqual(result["status"], "abstained")
+        self.assertEqual(result["retry_count"], 1)
+        self.mocks["rewrite_query"].assert_called_once()
+        self.assertEqual(self.mocks["generate_answer"].call_count, 2)
+
+    def test_generator_abstention_can_recover_after_one_retrieval(self):
+        self.mocks["grade_evidence"].return_value = controller.EvidenceAssessment(
+            sufficient=True, reason="Đủ bằng chứng.", supporting_sources=[1]
+        )
+        self.mocks["generate_answer"].side_effect = [agentic.ABSTAIN_MESSAGE, "Supported answer [S1]"]
+        result = self.graph.invoke({"question": "Question"})
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["retry_count"], 1)
+        self.assertIn("Bước sinh trả lời", self.mocks["rewrite_query"].call_args.args[2])
 
     def test_graph_can_be_reused_without_state_leak(self):
         self.mocks["grade_evidence"].return_value = controller.EvidenceAssessment(
-            sufficient=False, reason="Thiếu bằng chứng."
+            sufficient=False, reason="Thiếu bằng chứng.", supporting_sources=[]
         )
         self.graph.invoke({"question": "First question"})
         self.mocks["grade_evidence"].return_value = controller.EvidenceAssessment(
-            sufficient=True, reason="Đủ bằng chứng."
+            sufficient=True, reason="Đủ bằng chứng.", supporting_sources=[1]
         )
         result = self.graph.invoke({"question": "Second question"})
         self.assertEqual(result["retry_count"], 0)
@@ -136,7 +179,7 @@ class AgenticGraphTests(unittest.TestCase):
 
         self.mocks["grade_evidence"].side_effect = [
             ServerError(503, {"error": {"code": 503, "message": "Busy"}}),
-            controller.EvidenceAssessment(sufficient=True, reason="Đủ bằng chứng."),
+            controller.EvidenceAssessment(sufficient=True, reason="Đủ bằng chứng.", supporting_sources=[1]),
         ]
         result = self.graph.invoke({"question": "Question"})
         self.assertEqual(result["status"], "answered")
@@ -146,7 +189,7 @@ class AgenticGraphTests(unittest.TestCase):
 
     def test_custom_limits_are_used_by_agentic(self):
         self.mocks["grade_evidence"].return_value = controller.EvidenceAssessment(
-            sufficient=True, reason="Đủ bằng chứng."
+            sufficient=True, reason="Đủ bằng chứng.", supporting_sources=[1]
         )
         graph = agentic.build_graph(top_k=2, candidate_k=10)
         result = graph.invoke({"question": "Question"})
@@ -170,7 +213,7 @@ class ControllerTests(unittest.TestCase):
     def test_schema_rejects_string_boolean_and_blank_query(self):
         with self.assertRaises(ValidationError):
             controller.EvidenceAssessment.model_validate_json(
-                '{"sufficient": "false", "reason": "Missing evidence"}'
+                '{"sufficient": "false", "reason": "Missing evidence", "supporting_sources": []}'
             )
         with self.assertRaises(ValidationError):
             controller.RewrittenQuery.model_validate_json('{"query": "  "}')
@@ -180,10 +223,15 @@ class ControllerTests(unittest.TestCase):
             with patch("scripts.generation.gemini_generator.genai.Client") as factory:
                 generate = factory.return_value.__enter__.return_value.models.generate_content
                 generate.return_value = SimpleNamespace(
-                    text='{"sufficient": false, "reason": "Thiếu phiên bản."}'
+                    text='{"sufficient": false, "reason": "Thiếu phiên bản.", "supporting_sources": []}'
                 )
                 result = controller.grade_evidence("Question", make_chunks("doc", 1))
                 self.assertFalse(result.sufficient)
+                generate.return_value = SimpleNamespace(
+                    text='{"sufficient": true, "reason": "Invalid source.", "supporting_sources": [2]}'
+                )
+                with self.assertRaisesRegex(ValueError, "ngoài context"):
+                    controller.grade_evidence("Question", make_chunks("doc", 1))
                 generate.return_value = SimpleNamespace(text="invalid JSON")
                 with self.assertRaises(ValidationError):
                     controller.grade_evidence("Question", make_chunks("doc", 1))

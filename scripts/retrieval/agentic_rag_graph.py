@@ -12,6 +12,7 @@ from scripts.generation.agentic_controller import grade_evidence, rewrite_query
 from scripts.generation.gemini_generator import ABSTAIN_MESSAGE, generate_answer
 from scripts.retrieval.bm25_search import load_bm25
 from scripts.retrieval.dense_search_pgvector import MODEL_NAME
+from scripts.retrieval.evidence_context import expand_contexts
 from scripts.retrieval.hybrid_retriever import retrieve_hybrid
 from scripts.retrieval.reranker import RERANKER_MODEL, rerank_chunks
 
@@ -29,6 +30,7 @@ class AgenticRAGState(TypedDict, total=False):
     retry_count: int
     evidence_sufficient: bool
     evidence_reason: str
+    supporting_sources: list[int]
     answer: str
     status: str
     trace: list[dict]
@@ -59,6 +61,7 @@ def build_graph(device="cuda", *, top_k=TOP_K, candidate_k=CANDIDATE_K, retrieva
             "retry_count": 0,
             "evidence_sufficient": False,
             "evidence_reason": "",
+            "supporting_sources": [],
             "answer": "",
             "status": "running",
             "trace": [],
@@ -83,12 +86,29 @@ def build_graph(device="cuda", *, top_k=TOP_K, candidate_k=CANDIDATE_K, retrieva
             })
         candidates = list(pool.values())
 
-        # Luôn chấm theo câu hỏi gốc, kể cả khi tìm bằng truy vấn viết lại.
-        contexts = rerank_chunks(state["question"], candidates, reranker, top_k=top_k)
+        # Lượt đầu chấm theo câu hỏi gốc; lượt bổ sung kết hợp điểm cao nhất giữa câu hỏi gốc và truy vấn viết lại.
+        if state["retry_count"] == 0 or state["search_query"] == state["question"]:
+            contexts = rerank_chunks(state["question"], candidates, reranker, top_k=top_k)
+        else:
+            orig_ranked = rerank_chunks(state["question"], candidates, reranker, top_k=len(candidates))
+            rewrite_ranked = rerank_chunks(state["search_query"], candidates, reranker, top_k=len(candidates))
+            rewrite_scores = {chunk["chunk_id"]: chunk["score"] for chunk in rewrite_ranked}
+            merged = []
+            for chunk in orig_ranked:
+                rewrite_score = rewrite_scores.get(chunk["chunk_id"], chunk["score"])
+                merged.append({
+                    **chunk,
+                    "original_rerank_score": chunk["score"],
+                    "rewrite_rerank_score": rewrite_score,
+                    "score": max(chunk["score"], rewrite_score),
+                })
+            merged.sort(key=lambda chunk: (-chunk["score"], chunk["rrf_rank"]))
+            contexts = merged[:top_k]
         for chunk in contexts:
             # Sau khi gộp hai lượt, vị trí trong pool không phải thứ hạng RRF.
             # retrieval_rank ở trên giữ thứ hạng RRF của lượt tìm ra đoạn đó.
             chunk["candidate_position"] = chunk.pop("rrf_rank")
+        contexts = expand_contexts(contexts, dense_model.tokenizer)
 
         event = {
             "node": "retrieve",
@@ -97,6 +117,7 @@ def build_graph(device="cuda", *, top_k=TOP_K, candidate_k=CANDIDATE_K, retrieva
             "new_candidate_ids": [c["chunk_id"] for c in new_candidates],
             "candidate_ids": [c["chunk_id"] for c in candidates],
             "context_ids": [c["chunk_id"] for c in contexts],
+            "evidence_chunk_ids": [chunk_id for c in contexts for chunk_id in c["chunk_ids"]],
         }
         return {
             "candidates": candidates,
@@ -111,10 +132,12 @@ def build_graph(device="cuda", *, top_k=TOP_K, candidate_k=CANDIDATE_K, retrieva
             "retry_count": state["retry_count"],
             "sufficient": assessment.sufficient,
             "reason": assessment.reason,
+            "supporting_sources": assessment.supporting_sources,
         }
         return {
             "evidence_sufficient": assessment.sufficient,
             "evidence_reason": assessment.reason,
+            "supporting_sources": assessment.supporting_sources,
             "trace": state["trace"] + [event],
         }
 
@@ -142,12 +165,21 @@ def build_graph(device="cuda", *, top_k=TOP_K, candidate_k=CANDIDATE_K, retrieva
     def generate_node(state):
         answer = generate_answer(state["question"], state["contexts"])
         # Generator vẫn có thể từ chối dù grader cho rằng đã đủ bằng chứng.
-        status = "abstained" if answer == ABSTAIN_MESSAGE else "answered"
+        status = "abstained" if answer.strip() == ABSTAIN_MESSAGE else "answered"
         return {
             "answer": answer,
             "status": status,
+            "evidence_reason": (
+                "Bước sinh trả lời chưa xác nhận đủ nguồn. Tìm đoạn giải thích hoặc cách xử lý đúng sản phẩm, phiên bản và lỗi."
+                if status == "abstained" else state["evidence_reason"]
+            ),
             "trace": state["trace"] + [{"node": "generate", "status": status}],
         }
+
+    def route_after_generate(state):
+        if state["status"] == "abstained" and state["retry_count"] < MAX_RETRIES:
+            return "rewrite_query"
+        return "finish"
 
     def abstain_node(state):
         return {
@@ -176,7 +208,7 @@ def build_graph(device="cuda", *, top_k=TOP_K, candidate_k=CANDIDATE_K, retrieva
         "generate": "generate", "rewrite_query": "rewrite_query", "abstain": "abstain",
     })
     builder.add_edge("rewrite_query", "retrieve")
-    builder.add_edge("generate", END)
+    builder.add_conditional_edges("generate", route_after_generate, {"rewrite_query": "rewrite_query", "finish": END})
     builder.add_edge("abstain", END)
     return builder.compile()
 

@@ -15,6 +15,7 @@ from evaluation.metrics import read_reviews, summarize
 from scripts.generation.agentic_controller import AGENTIC_POLICY_VERSION
 from scripts.generation.gemini_generator import ABSTAIN_MESSAGE, MODEL_NAME as GEMINI_MODEL
 from scripts.generation.gemini_generator import generate_answer, track_gemini_requests
+from scripts.retrieval.evidence_context import CONTEXT_TOKEN_BUDGET, NEIGHBOR_RADIUS, RESOLUTION_SCAN_RADIUS, SUPPLEMENTS_PER_DOCUMENT
 
 
 def build_runner(device):
@@ -24,6 +25,7 @@ def build_runner(device):
     from scripts.retrieval.agentic_rag_graph import build_graph
     from scripts.retrieval.bm25_search import load_bm25
     from scripts.retrieval.dense_search_pgvector import MODEL_NAME, retrieve_pgvector
+    from scripts.retrieval.evidence_context import expand_contexts
     from scripts.retrieval.hybrid_retriever import retrieve_hybrid
     from scripts.retrieval.reranker import RERANKER_MODEL, rerank_chunks
 
@@ -49,6 +51,7 @@ def build_runner(device):
             contexts = candidates[:5]
             if configuration == "hybrid_rerank":
                 contexts = rerank_chunks(question, candidates, reranker, top_k=5)
+        contexts = expand_contexts(contexts, encoder.tokenizer)
         # Chỉ retry lỗi dịch vụ 5xx; lỗi quota ngày sẽ được báo và lưu checkpoint.
         for attempt in range(3):
             try:
@@ -97,6 +100,9 @@ def experiment_config(sample_file, device, interval):
             "configurations": list(CONFIGURATIONS), "gemini_model": GEMINI_MODEL,
             "agentic_policy": AGENTIC_POLICY_VERSION, "device": device,
             "top_k": 5, "candidate_k": 20, "max_corrective_retrievals": 1,
+            "context_token_budget": CONTEXT_TOKEN_BUDGET, "neighbor_radius": NEIGHBOR_RADIUS,
+            "resolution_scan_radius": RESOLUTION_SCAN_RADIUS,
+            "supplements_per_document": SUPPLEMENTS_PER_DOCUMENT,
             "request_interval_seconds": interval,
             "packages": {name: version(name) for name in ("torch", "sentence-transformers", "bm25s", "google-genai", "langgraph")}}
 

@@ -7,6 +7,7 @@ from sentence_transformers import CrossEncoder, SentenceTransformer
 from scripts.generation.gemini_generator import generate_answer
 from scripts.retrieval.bm25_search import load_bm25
 from scripts.retrieval.dense_search_pgvector import MODEL_NAME
+from scripts.retrieval.evidence_context import expand_contexts
 from scripts.retrieval.hybrid_retriever import retrieve_hybrid
 from scripts.retrieval.reranker import RERANKER_MODEL, rerank_chunks
 
@@ -21,15 +22,15 @@ class HybridRAGState(TypedDict):
     answer: str
 
 
-def build_graph(use_reranker=False):
+def build_graph(use_reranker=False, device="cuda"):
     """Tạo luồng Hybrid RAG, có thể bật thêm reranker."""
-    dense_model = SentenceTransformer(MODEL_NAME)
+    dense_model = SentenceTransformer(MODEL_NAME, device=device)
     bm25_index = load_bm25()
 
     # Chỉ tải model reranker khi người dùng bật --rerank.
     reranker = None
     if use_reranker:
-        reranker = CrossEncoder(RERANKER_MODEL, device="cuda")
+        reranker = CrossEncoder(RERANKER_MODEL, device=device)
 
     def retrieve_node(state: HybridRAGState):
         question = state["question"]
@@ -49,7 +50,7 @@ def build_graph(use_reranker=False):
         else:
             chunks = rerank_chunks(question, candidates, reranker, top_k=TOP_K)
 
-        return {"contexts": chunks}
+        return {"contexts": expand_contexts(chunks, dense_model.tokenizer)}
 
     def generate_node(state: HybridRAGState):
         # Gemini nhận câu hỏi và 5 chunk cuối cùng.
@@ -68,13 +69,14 @@ def build_graph(use_reranker=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--rerank", action="store_true")
+    parser.add_argument("--device", choices=["cuda", "cpu"], default="cuda")
     args = parser.parse_args()
 
     question = input("Nhập câu hỏi: ").strip()
     if not question:
         return
 
-    graph = build_graph(use_reranker=args.rerank)
+    graph = build_graph(use_reranker=args.rerank, device=args.device)
     result = graph.invoke({
         "question": question,
         "contexts": [],
