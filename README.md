@@ -119,7 +119,7 @@ START → initialize → retrieve → grade_evidence
 
 - Mỗi lượt tìm lấy tối đa 20 ứng viên sau RRF từ hai nhánh Dense và BM25.
 - Lượt bổ sung gộp ứng viên hai lượt theo `chunk_id`, tối đa 40 đoạn, rồi rerank theo câu hỏi gốc để chọn tối đa 5 đoạn gốc.
-- Cả bốn luồng có thể bổ sung tối đa hai đoạn cho mỗi tài liệu từ vùng cách đoạn gốc tối đa ba chunk. Ưu tiên mục Answer hoặc Resolution rồi đến đoạn có bước thực hiện. Ngân sách chung là 1.800 token văn bản bằng tokenizer MiniLM. Mỗi nhãn trích dẫn lưu các `chunk_ids` đi kèm.
+- Cả bốn luồng có thể bổ sung tối đa hai đoạn cho mỗi tài liệu từ vùng lân cận cách đoạn gốc tối đa 3 chunk, đồng thời quét mở rộng tới 12 chunk để tìm mục Answer, Resolution hoặc Workaround rồi đến đoạn có bước thực hiện. Ngân sách chung là 1.800 token văn bản bằng tokenizer MiniLM. Mỗi nhãn trích dẫn lưu các `chunk_ids` đi kèm.
 - Câu hỏi gốc luôn dùng để kiểm tra bằng chứng và sinh câu trả lời. Truy vấn viết lại phục vụ tìm kiếm.
 - Grader và query rewriter dùng `GEMINI_API_KEY` và `GEMINI_MODEL` trong `.env`. Phản hồi JSON được kiểm tra bằng Pydantic. Lỗi mạng, lỗi API hoặc JSON không hợp lệ được báo thành lỗi chạy.
 - Grader và generator dùng chung tiêu chí về mục đích câu hỏi và phạm vi sản phẩm, phiên bản, mã lỗi. Khi grader xác nhận đủ, nó đưa danh sách nhãn nguồn để generator kiểm tra trước. Khi hệ thống kết thúc ở trạng thái `abstained`, `answer` là `INSUFFICIENT_EVIDENCE`.
@@ -153,7 +153,7 @@ Bộ đánh giá chạy cùng một mẫu câu hỏi qua bốn cấu hình, rồ
 
 ### 1. Chọn tập câu hỏi
 
-Mẫu mặc định `evaluation/sample.jsonl` đã có sẵn. Chạy lệnh bên dưới để tạo mẫu khi file chưa tồn tại.
+Repo đã có sẵn mẫu mặc định `evaluation/sample.jsonl` (30 câu) và bộ mẫu đánh giá cuối cùng `evaluation/sample100.jsonl` (100 câu gồm 50 `original-positive` và 50 `original-impossible`). Chạy lệnh bên dưới nếu cần tạo mẫu mới khi file chưa tồn tại.
 
 ```cmd
 python -m scripts.evaluation.prepare_sample --size 30 --seed 42
@@ -171,13 +171,17 @@ Kiểm tra kế hoạch trước, không nạp model hoặc gọi Gemini:
 python -m scripts.evaluation.run --dry-run
 ```
 
-Khi đã sẵn sàng quota, PostgreSQL và BM25 index, chạy thật:
+Khi đã sẵn sàng quota, PostgreSQL và BM25 index, chạy thật (mẫu 100 câu cuối cùng hoặc mẫu 30 câu mặc định):
 
 ```cmd
-python -m scripts.evaluation.run --output results/evaluation/qa30_context_v3
+:: Chạy đầy đủ bộ mẫu 100 câu (400 lượt)
+python -m scripts.evaluation.run --sample evaluation/sample100.jsonl --output results/evaluation/qa100_context_v4
+
+:: Hoặc chạy nhanh với mẫu mặc định 30 câu (120 lượt)
+python -m scripts.evaluation.run
 ```
 
-Mặc định CUDA, Top 5, 20 ứng viên mỗi nhánh và khoảng cách gọi Gemini tối thiểu 5 giây. Chạy 30 câu × 4 cấu hình tạo 120 lượt hỏi đáp; số request API có thể lớn hơn vì Agentic có grader, rewrite và generator. Chỉ câu hỏi được truyền vào RAG; reference và gold_filename chỉ dùng để chấm.
+Mặc định CUDA, Top 5, 20 ứng viên mỗi nhánh và khoảng cách gọi Gemini tối thiểu 5 giây. Bộ 100 câu × 4 cấu hình tạo 400 lượt hỏi đáp (mẫu mặc định 30 câu tạo 120 lượt); số request API có thể lớn hơn vì Agentic có grader, rewrite và generator. Chỉ câu hỏi được truyền vào RAG; reference và gold_filename chỉ dùng để chấm.
 
 Mỗi đợt tạo một thư mục riêng trong `results/evaluation/`. Khi bỏ `--output`, runner dùng tên theo thời gian.
 
@@ -219,6 +223,14 @@ Accuracy có mẫu số là số câu positive; từ chối nhận 0. Grounding/
 Độ trễ ghi cả thời gian thực và thời gian đã trừ nghỉ chủ động do quota. Cả hai gồm mạng, inference và retry dịch vụ. Bốn luồng dùng chung tài nguyên truy xuất và model được warm-up trước khi bắt đầu đo. Số `client_calls` trong summary chỉ thuộc các lượt hoàn thành. Lượt lỗi được ghi riêng trong `errors.jsonl`. SDK có thể tự retry thêm bên trong.
 
 Code hiện có ba phần nhỏ trong `evaluation/`: `files.py` (dữ liệu và I/O), `runner.py` (chạy bốn cấu hình), `metrics.py` (chấm từ file). Các lệnh ở `scripts/evaluation/` chỉ đọc tham số rồi gọi các phần này.
+
+### 4. Kết quả đánh giá cuối cùng (100 câu / 400 lượt)
+
+Báo cáo tổng hợp và bảng số liệu chính thức của đợt đánh giá 100 câu (`qa100_context_v4`) trên cả bốn cấu hình được lưu trong thư mục `reports/`:
+
+- Báo cáo chi tiết: [reports/evaluation_summary.md](./reports/evaluation_summary.md)
+- Bảng số liệu CSV: [reports/qa100_v4_summary.csv](./reports/qa100_v4_summary.csv)
+- Thống kê kiểm tra dữ liệu & câu trùng: [reports/dataset_audit.md](./reports/dataset_audit.md), [reports/duplicate_questions.csv](./reports/duplicate_questions.csv)
 
 ## Kiểm thử offline
 
