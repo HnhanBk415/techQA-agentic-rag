@@ -108,20 +108,21 @@ In Netcool/Impact IPL, what happens when Exit() is called inside a User Defined 
 
 ## Agentic RAG bằng LangGraph
 
-Luồng Agentic dùng Hybrid + Reranker để chọn tối đa 5 đoạn bằng chứng. Gemini kiểm tra liệu các đoạn có đủ thông tin trả lời câu hỏi gốc hay chưa. Nếu thiếu, Gemini viết lại truy vấn và hệ thống tìm bổ sung tối đa một lần.
+Luồng Agentic dùng Hybrid + Reranker để chọn tối đa 5 nguồn bằng chứng. Gemini kiểm tra liệu các nguồn có đủ để trả lời câu hỏi gốc hay chưa. Nếu grader hoặc generator từ chối, Agentic có thể viết lại truy vấn và tìm bổ sung một lần.
 
 ```text
 START → initialize → retrieve → grade_evidence
-                                 ├─ đủ → generate → END
+                                 ├─ đủ → generate → END hoặc rewrite_query nếu từ chối ở lượt đầu
                                  ├─ thiếu, chưa tìm bổ sung → rewrite_query → retrieve
                                  └─ thiếu, đã tìm bổ sung → abstain → END
 ```
 
 - Mỗi lượt tìm lấy tối đa 20 ứng viên sau RRF từ hai nhánh Dense và BM25.
-- Lượt bổ sung gộp ứng viên hai lượt theo `chunk_id`, tối đa 40 đoạn, rồi rerank theo câu hỏi gốc để chọn tối đa 5 đoạn.
+- Lượt bổ sung gộp ứng viên hai lượt theo `chunk_id`, tối đa 40 đoạn, rồi rerank theo câu hỏi gốc để chọn tối đa 5 đoạn gốc.
+- Cả bốn luồng có thể bổ sung tối đa hai đoạn cho mỗi tài liệu từ vùng cách đoạn gốc tối đa ba chunk. Ưu tiên mục Answer hoặc Resolution rồi đến đoạn có bước thực hiện. Ngân sách chung là 1.800 token văn bản bằng tokenizer MiniLM. Mỗi nhãn trích dẫn lưu các `chunk_ids` đi kèm.
 - Câu hỏi gốc luôn dùng để kiểm tra bằng chứng và sinh câu trả lời. Truy vấn viết lại phục vụ tìm kiếm.
 - Grader và query rewriter dùng `GEMINI_API_KEY` và `GEMINI_MODEL` trong `.env`. Phản hồi JSON được kiểm tra bằng Pydantic. Lỗi mạng, lỗi API hoặc JSON không hợp lệ được báo thành lỗi chạy.
-- Trạng thái cuối gồm `answered` hoặc `abstained`. Khi từ chối, `answer` là `INSUFFICIENT_EVIDENCE`. Generator vẫn có thể từ chối sau khi grader đánh dấu đủ bằng chứng.
+- Grader và generator dùng chung tiêu chí về mục đích câu hỏi và phạm vi sản phẩm, phiên bản, mã lỗi. Khi grader xác nhận đủ, nó đưa danh sách nhãn nguồn để generator kiểm tra trước. Khi hệ thống kết thúc ở trạng thái `abstained`, `answer` là `INSUFFICIENT_EVIDENCE`.
 - `trace` trong state ghi truy vấn, các mã đoạn, kết quả grader và đường đi của graph để phục vụ đánh giá.
 
 Cài các thư viện và chạy từ thư mục gốc repo sau khi PostgreSQL và BM25 index đã sẵn sàng.
@@ -173,12 +174,12 @@ python -m scripts.evaluation.run --dry-run
 Khi đã sẵn sàng quota, PostgreSQL và BM25 index, chạy thật:
 
 ```cmd
-python -m scripts.evaluation.run
+python -m scripts.evaluation.run --output results/evaluation/qa30_context_v3
 ```
 
 Mặc định CUDA, Top 5, 20 ứng viên mỗi nhánh và khoảng cách gọi Gemini tối thiểu 5 giây. Chạy 30 câu × 4 cấu hình tạo 120 lượt hỏi đáp; số request API có thể lớn hơn vì Agentic có grader, rewrite và generator. Chỉ câu hỏi được truyền vào RAG; reference và gold_filename chỉ dùng để chấm.
 
-Mỗi đợt chỉ có một thư mục `results/evaluation/<timestamp>/`:
+Mỗi đợt tạo một thư mục riêng trong `results/evaluation/`. Khi bỏ `--output`, runner dùng tên theo thời gian.
 
 - `run.json`: cấu hình, hash code/tập câu hỏi, fingerprint pgvector và BM25, cùng tiến độ.
 - `responses.jsonl`: câu trả lời, context thực sự được cấp, trace và thời gian từng lượt.
@@ -199,18 +200,19 @@ Chạy một tiến trình cho mỗi thư mục kết quả và giữ nguyên c�
 Trong `manual_review.csv`, đọc câu hỏi/reference/câu trả lời và đối chiếu các context tương ứng trong `responses.jsonl`:
 
 - `answer_correct`: 0/1 trên câu original-positive. Từ chối câu positive tự nhận 0.
+- `answer_evidence_present`: 0/1 trên câu original-positive. Điền 1 nếu các đoạn thực sự cấp cho model hỗ trợ đủ ý chính của lời giải, kể cả khi model từ chối. Khi chưa chấm đủ, `summary.csv` ghi số câu đang chờ và để trống `answer_evidence_rate`.
 - `total_claims`: số phát biểu thực tế; không đếm lời dẫn và nhãn nguồn.
 - `grounded_claims`: phát biểu có ít nhất một context đã cấp hỗ trợ.
 - `correctly_cited_claims`: phát biểu trích ít nhất một nguồn thực sự hỗ trợ.
 - `reviewer`, `notes`: ghi người chấm và lý do. Nếu do trợ lý chấm, ghi rõ assistant_review và xem là sơ bộ, không phải thẩm định người chấm độc lập.
 
-Giữ nguyên các cột câu hỏi/câu trả lời/nhãn; chỉ nhập điểm và nhận xét. Cần 0 <= cited <= grounded <= total. Câu impossible vẫn chấm grounding/citation nếu hệ thống trả lời, nhưng không điền answer_correct. Đánh dấu trường hợp nhãn/reference có vấn đề trong notes, không tự relabel.
+Giữ nguyên các cột câu hỏi, câu trả lời và nhãn. Chỉ nhập điểm và nhận xét. Cần 0 <= cited <= grounded <= total. Với câu impossible, chấm grounding và citation nếu hệ thống trả lời. Để trống `answer_correct` và `answer_evidence_present`. Đánh dấu trường hợp nhãn hoặc tham chiếu có vấn đề trong `notes`.
 
 ```cmd
 python -m scripts.evaluation.summarize results/evaluation/THU_MUC_DA_XONG
 ```
 
-Hit@5 và MRR@5 được tính tự động từ tên tài liệu chuẩn trong các context đã lưu, không truy xuất lại. Thứ hạng tính theo chunk. Với một gold_filename, Recall@5 theo nhãn đó trùng Hit@5. Một tài liệu chuẩn không bao phủ mọi tài liệu liên quan khác hoặc chứng minh đoạn đã chứa đáp án.
+Hit@5 và MRR@5 được tính tự động từ tên tài liệu chuẩn trong các context đã lưu. Thứ hạng tính theo đoạn gốc của từng context. Với một gold_filename, Recall@5 theo nhãn đó trùng Hit@5. `answer_evidence_rate` đo tỷ lệ câu positive có đủ bằng chứng cho lời giải trong context đã cấp.
 
 Accuracy có mẫu số là số câu positive; từ chối nhận 0. Grounding/citation cộng số phát biểu trên các đầu ra có trả lời. Khi chưa chấm đủ, các điểm nội dung để trống và ghi số pending, không coi là 0. Các tỷ lệ abstention chỉ so với nhãn gốc; impossible không tự chứng minh không có đáp án trong corpus đầy đủ.
 
