@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ground: #F4F4F5;
+  --color-panel: #FFFFFF;
+  --color-panel-muted: #FAFAFA;
+  --color-ink: #18181B;
+  --color-ink-secondary: #3F3F46;
+  --color-ink-muted: #71717A;
+  --color-border-hair: #E4E4E7;
+  --color-border-strong: #D4D4D8;
+  --color-cobalt: #0F62FE;
+  --color-cobalt-hover: #0353E9;
+  --color-on-cobalt: #FFFFFF;
+  --color-cobalt-tint: #EDF5FF;
+  --color-cobalt-border: #A6C8FF;
+  --color-ok: #198038;
+  --color-ok-tint: #DEFBE6;
+  --color-ok-border: #6FDC8C;
+  --color-warn: #B28600;
+  --color-warn-ink: #735300;
+  --color-warn-tint: #FCF4D6;
+  --color-warn-border: #F1C21B;
+  --color-err: #DA1E28;
+  --color-err-tint: #FFF1F1;
+  --color-err-border: #FFB3B8;
+
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --text-nav: 15px;
+  --text-nav--line-height: 22px;
+  --text-nav--letter-spacing: -0.015em;
+  --text-nav--font-weight: 600;
+
+  --text-section: 11.5px;
+  --text-section--line-height: 16px;
+  --text-section--letter-spacing: 0.05em;
+  --text-section--font-weight: 600;
+
+  --text-prose: 14px;
+  --text-prose--line-height: 23px;
+
+  --text-body-sm: 13px;
+  --text-body-sm--line-height: 19.5px;
+
+  --text-label: 13px;
+  --text-label--line-height: 18px;
+  --text-label--font-weight: 500;
+
+  --text-label-xs: 12px;
+  --text-label-xs--line-height: 16px;
+  --text-label-xs--font-weight: 500;
+
+  --text-mono-sm: 12px;
+  --text-mono-sm--line-height: 18px;
+  --text-mono-sm--font-weight: 500;
+
+  --text-mono-xs: 11.5px;
+  --text-mono-xs--line-height: 16px;
+}
+
+@layer base {
+  body {
+    background-color: var(--color-ground);
+    color: var(--color-ink);
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+}
+
+@keyframes cite-flash {
+  0% {
+    box-shadow: 0 0 0 2px var(--color-cobalt);
+  }
+  70% {
+    box-shadow: 0 0 0 2px var(--color-cobalt);
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+  }
+}
+
+.cite-highlight-ring {
+  animation: cite-flash 1.15s ease-out;
+}

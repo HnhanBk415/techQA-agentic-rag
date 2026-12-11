@@ -226,3 +226,6 @@ data/processed/
 # Keep generated experiment results local.
 /results/*
 !/results/.gitkeep
+
+# React frontend dependencies
+frontend/node_modules/
